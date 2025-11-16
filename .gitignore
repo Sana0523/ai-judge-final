@@ -1,0 +1,49 @@
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+dist/
+wheels/
+*.egg-info/
+*.tar.gz
+
+# Environments
+.venv/
+env/
+venv/
+ENV/
+.env
+
+# Tests
+.pytest_cache/
+
+# MyPy
+.mypy_cache/
+
+
+# Environment variables containing tokens (HF_TOKEN, GEMINI_API_KEY)
+.env
+.env.*
+
+
+# Temporary files created by service.py for transcription
+# The tempfile module is used for this.
+*.wav
+*.mp3
+*.m4a
+
+# Temporary audio files created by test_full_pipeline.py
+test_upload.wav
+test_diarization.wav
+
+# Diarization/Whisper cache and downloads
+# Pyannote models (if downloaded to home directory or custom cache)
+.cache/
