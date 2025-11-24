@@ -11,6 +11,7 @@ import wave
 import json
 import time
 from pathlib import Path
+from diarization import SpeakerDiarizer, SimpleSpeakerSeparator
 
 # Configuration
 API_BASE_URL = "http://127.0.0.1:8000"
@@ -45,7 +46,7 @@ class Phase1Tester:
         asyncio.run(self.test_websocket_live())
         
         # Test 4: Diarization
-        # self.test_diarization()
+        self.test_diarization()
         
         # Print final results
         self.print_results()
@@ -296,7 +297,7 @@ class Phase1Tester:
             print("🎉 ALL TESTS PASSED! Phase 1 is complete!")
         else:
             print("⚠️  Some tests failed. Check the output above for details.")
-
+# testing ...
 if __name__ == "__main__":
     print("\n🚀 Starting Phase 1 comprehensive test suite...")
     print("⚠️  Make sure service.py is running before starting!")

@@ -1,260 +1,168 @@
 import uvicorn
 from fastapi import FastAPI, UploadFile, File, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-import time
 import whisper
 import os
 import tempfile
 from contextlib import asynccontextmanager
 import asyncio
 import numpy as np
-from typing import Dict, List
 from datetime import datetime
 import json
+import time
+from dotenv import load_dotenv
+
+# --- Custom Modules ---
+from diarization import SpeakerDiarizer
+from judge_pipeline import JudgePipeline
+
+load_dotenv()
 
 # --- Configuration ---
 SAMPLE_RATE = 16000
-CHUNK_DURATION_SECONDS = 2
-CHUNK_SIZE_BYTES = CHUNK_DURATION_SECONDS * SAMPLE_RATE * 2
+CHUNK_DURATION_SECONDS = 2.0
+CHUNK_SIZE_BYTES = int(CHUNK_DURATION_SECONDS * SAMPLE_RATE * 2)
 
-# --- Model Loading ---
-print("Loading Whisper model...")
-model = whisper.load_model("base")
-print("Whisper model loaded successfully.")
+# --- Global Components ---
+model = None
+diarizer = None
+judge = None
 
-# --- Application Lifecycle ---
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Handles startup and shutdown events for the application."""
-    print("AI Debate Judge STT Service is starting up.")
+    global model, diarizer, judge
+    print("🚀 Starting AI Debate Judge Service...")
+    
+    print("   1. Loading Whisper...")
+    model = whisper.load_model("base")
+    
+    print("   2. Loading Diarizer...")
+    diarizer = SpeakerDiarizer()
+    
+    print("   3. Initializing Judge (Gemini)...")
+    judge = JudgePipeline()
+    
+    print("✅ Service Ready.")
     yield
-    print("AI Debate Judge STT Service is shutting down.")
+    print("🛑 Service Stopped.")
 
-# --- FastAPI App Initialization ---
-app = FastAPI(
-    title="AI Debate Judge - Speech-to-Text Service",
-    description="An API to transcribe audio using the Whisper model via file upload or live WebSocket.",
-    version="2.0.0",
-    lifespan=lifespan
-)
+app = FastAPI(title="AI Debate Judge API", lifespan=lifespan)
 
-# Add CORS middleware for frontend integration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Update with specific origins in production
-    allow_credentials=True,
+    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# --- Helper function for chunk transcription ---
-async def transcribe_chunk(audio_data: bytes, chunk_start_time: float, speaker_id: str = "speaker_1"):
-    """Transcribe a single chunk with timestamp and speaker info."""
-    if not audio_data or len(audio_data) < 1000:  # Skip very small chunks
-        return None
-    
-    # Convert raw bytes to NumPy array
+# --- WebSocket (Live) ---
+async def transcribe_chunk(audio_data: bytes, chunk_start_time: float, speaker_id: str):
+    if len(audio_data) < 1000: return None
     audio_np = np.frombuffer(audio_data, dtype=np.int16).astype(np.float32) / 32768.0
-    
     try:
-        def run_transcription():
-            return model.transcribe(audio_np, fp16=False, language="en")
-        
-        result = await asyncio.to_thread(run_transcription)
+        result = await asyncio.to_thread(model.transcribe, audio_np, fp16=False, language="en")
         text = result["text"].strip()
-        
-        if not text:
-            return None
-        
-        # Calculate timing
-        duration = len(audio_data) / (SAMPLE_RATE * 2)
-        
+        if not text: return None
         return {
             "speaker": speaker_id,
             "text": text,
             "start_time": round(chunk_start_time, 2),
-            "end_time": round(chunk_start_time + duration, 2),
-            "confidence": result.get("language_probability", 0.0),
-            "timestamp": datetime.utcnow().isoformat()
+            "end_time": round(chunk_start_time + (len(audio_data)/(SAMPLE_RATE*2)), 2)
         }
-    except Exception as e:
-        print(f"Error during chunk transcription: {e}")
-        return None
+    except: return None
 
-# --- LIVE WebSocket Endpoint ---
 @app.websocket("/ws/transcribe")
 async def websocket_transcribe(websocket: WebSocket):
-    """Handles real-time audio streaming and transcription over a WebSocket."""
     await websocket.accept()
-    
-    # Get speaker ID from query params (default to speaker_1)
     speaker_id = websocket.query_params.get("speaker_id", "speaker_1")
-    room_id = websocket.query_params.get("room_id", "default")
-    
-    print(f"WebSocket connected: Room={room_id}, Speaker={speaker_id}")
-    
     audio_buffer = bytearray()
-    transcription_tasks = set()
-    total_audio_time = 0.0
+    total_time = 0.0
     
     try:
         while True:
             data = await websocket.receive_bytes()
             audio_buffer.extend(data)
-            
-            # Process audio in chunks
             while len(audio_buffer) >= CHUNK_SIZE_BYTES:
-                chunk_to_process = audio_buffer[:CHUNK_SIZE_BYTES]
+                chunk = audio_buffer[:CHUNK_SIZE_BYTES]
                 audio_buffer = audio_buffer[CHUNK_SIZE_BYTES:]
-                
-                print(f"[{speaker_id}] Processing chunk at {total_audio_time}s")
-                
-                # Create transcription task
-                task = asyncio.create_task(
-                    transcribe_chunk(bytes(chunk_to_process), total_audio_time, speaker_id)
-                )
-                transcription_tasks.add(task)
-                
-                # Callback when transcription completes
-                def task_done_callback(t: asyncio.Task):
-                    transcription_tasks.discard(t)
-                    if t.exception():
-                        print(f"Task failed: {t.exception()}")
-                        return
-                    
-                    result = t.result()
-                    if result:
-                        print(f"[{speaker_id}] Transcript: {result['text']}")
-                        # Send result without blocking
-                        asyncio.create_task(websocket.send_json({
-                            "type": "partial",
-                            "data": result
-                        }))
-                
-                task.add_done_callback(task_done_callback)
-                total_audio_time += CHUNK_DURATION_SECONDS
-
+                result = await transcribe_chunk(bytes(chunk), total_time, speaker_id)
+                if result: await websocket.send_json({"type": "partial", "data": result})
+                total_time += CHUNK_DURATION_SECONDS
     except WebSocketDisconnect:
-        print(f"[{speaker_id}] WebSocket disconnected. Processing remaining audio...")
-        
-        # Process final chunk if exists
-        if len(audio_buffer) > 1000:  # Only if significant audio remains
-            print(f"[{speaker_id}] Processing final chunk of {len(audio_buffer)} bytes...")
-            final_task = asyncio.create_task(
-                transcribe_chunk(bytes(audio_buffer), total_audio_time, speaker_id)
-            )
-            transcription_tasks.add(final_task)
-        
-        # Wait for all pending tasks
-        if transcription_tasks:
-            results = await asyncio.gather(*transcription_tasks, return_exceptions=True)
-            print(f"[{speaker_id}] All transcription tasks completed.")
-            
-            # Try to send final results (may fail if connection fully closed)
-            final_results = [r for r in results if r and not isinstance(r, Exception)]
-            if final_results:
-                try:
-                    await websocket.send_json({
-                        "type": "final",
-                        "data": final_results,
-                        "total_duration": total_audio_time
-                    })
-                except:
-                    print(f"[{speaker_id}] Could not send final results (connection closed)")
-        
-        print(f"[{speaker_id}] Session ended. Total duration: {total_audio_time}s")
-    
-    except Exception as e:
-        print(f"[{speaker_id}] Unexpected error: {e}")
-        await websocket.close(code=1011, reason="Internal error")
+        print(f"WS Disconnected: {speaker_id}")
 
-# --- File Upload Endpoint ---
-@app.post("/transcribe/", tags=["Transcription"])
-async def transcribe_audio(
-    file: UploadFile = File(...),
-    speaker_id: str = "speaker_1"
-):
-    """Handles transcription of a single uploaded audio file with timestamps."""
-    start_time = time.time()
-    print(f"Starting transcription for {file.filename} (Speaker: {speaker_id})...")
+# --- File Upload (Full Pipeline) ---
+@app.post("/transcribe/")
+async def transcribe_audio(file: UploadFile = File(...)):
+    print(f"📂 Processing: {file.filename}")
+    start_time = time.perf_counter()
     
-    # Write file to temp location
-    def sync_write_file(content):
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as temp_file:
-            temp_file.write(content)
-            return temp_file.name
-
-    content = await file.read()
-    temp_audio_path = await asyncio.to_thread(sync_write_file, content)
-    print(f"Saved temporary audio file to {temp_audio_path}")
+    # 1. Save Temp File
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
+        tmp.write(await file.read())
+        temp_path = tmp.name
     
     try:
-        # Transcribe with word-level timestamps
-        def sync_transcribe_file():
-            return model.transcribe(
-                temp_audio_path, 
-                fp16=False, 
-                language="en",
-                word_timestamps=True
-            )
+        # 2. Whisper
+        print("   📝 Transcribing...")
+        trans_result = await asyncio.to_thread(model.transcribe, temp_path, fp16=False, language="en", word_timestamps=True)
+        
+        # Format Whisper output
+        raw_segments = [{
+            "text": s["text"].strip(),
+            "start_time": round(s["start"], 2),
+            "end_time": round(s["end"], 2),
+            "confidence": s.get("avg_logprob", 0.0)
+        } for s in trans_result.get("segments", [])]
 
-        result = await asyncio.to_thread(sync_transcribe_file)
+        # 3. Diarization
+        print("   🗣️  Diarizing...")
+        diar_segments = diarizer.diarize(temp_path)
         
-        # Extract segments with timestamps
-        segments = []
-        for segment in result.get("segments", []):
-            segments.append({
-                "speaker": speaker_id,
-                "text": segment["text"].strip(),
-                "start_time": round(segment["start"], 2),
-                "end_time": round(segment["end"], 2),
-                "confidence": segment.get("avg_logprob", 0.0)
-            })
+        # 4. Merge & Stats (w/ Acoustic Features)
+        print("   📊 Analyzing Features...")
+        merged = diarizer.merge_with_transcription(raw_segments, diar_segments)
+        stats = diarizer.get_speaker_statistics(merged, temp_path)
         
-        transcription_text = result["text"].strip()
-        print("Transcription completed successfully!")
+        # 5. AI Judge
+        print("   ⚖️  Judging...")
+        formatted_data = judge.format_debate_data(merged, stats)
+        verdict = judge.judge_debate(formatted_data)
+        combined_text = " ".join(seg["text"] for seg in merged).strip()
+        duration_seconds = round(raw_segments[-1]["end_time"], 2) if raw_segments else 0.0
+        dominant_speaker = max(stats.items(), key=lambda x: x[1].get("total_time", 0))[0] if stats else "UNKNOWN"
+        processing_time = round(time.perf_counter() - start_time, 2)
         
+        return {
+            "speaker": dominant_speaker,
+            "transcription": combined_text,
+            "duration_seconds": duration_seconds,
+            "processing_time_seconds": processing_time,
+            "segments": merged,
+            "statistics": stats,
+            "ai_judgement": verdict
+        }
+
     except Exception as e:
-        print(f"Error occurred during transcription: {e}")
-        return {"error": "Transcription failed", "details": str(e)}
+        print(f"❌ Pipeline Error: {e}")
+        return {"error": str(e)}
     finally:
-        await asyncio.to_thread(os.remove, temp_audio_path)
-        print(f"Temporary file {temp_audio_path} deleted")
-        
-    end_time = time.time()
-    processing_time = round(end_time - start_time, 2)
-    print(f"Transcription completed in {processing_time} seconds")
-    
-    return {
-        "filename": file.filename,
-        "speaker": speaker_id,
-        "transcription": transcription_text,
-        "segments": segments,
-        "processing_time_seconds": processing_time,
-        "duration_seconds": segments[-1]["end_time"] if segments else 0
-    }
+        if os.path.exists(temp_path): os.remove(temp_path)
 
-# --- Health Check Endpoint ---
-@app.get("/health", tags=["System"])
+@app.get("/health")
 async def health_check():
-    """Check if the service is running."""
+    status = "healthy" if all([model, diarizer, judge]) else "initializing"
+    judge_model = getattr(judge, "model_name", "unknown") if judge else "unknown"
     return {
-        "status": "healthy",
-        "model": "whisper-base",
-        "timestamp": datetime.utcnow().isoformat()
-    }
-
-# --- Get Transcription Stats ---
-@app.get("/stats", tags=["System"])
-async def get_stats():
-    """Get service statistics."""
-    return {
-        "model": "whisper-base",
-        "sample_rate": SAMPLE_RATE,
-        "chunk_duration": CHUNK_DURATION_SECONDS,
-        "supported_formats": ["wav", "mp3", "m4a", "flac"]
+        "status": status,
+        "model": judge_model,
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "components": {
+            "whisper_loaded": model is not None,
+            "diarizer_loaded": diarizer is not None,
+            "judge_loaded": judge is not None
+        }
     }
 
 if __name__ == "__main__":
-    print("Starting the Uvicorn server for the STT service...")
     uvicorn.run(app, host="0.0.0.0", port=8000)

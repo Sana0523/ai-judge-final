@@ -1,91 +1,169 @@
-# judge_pipeline.py
 import json
-from google import genai
+import google.generativeai as genai
 from typing import Dict, List
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # --- Configuration ---
-# Ensure your GEMINI_API_KEY is set as an environment variable (or load from .env)
-client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-JUDGE_MODEL = 'gemini-2.5-pro' # Use Pro for better reasoning and JSON compliance
+api_key = os.getenv("GEMINI_API_KEY")
+if not api_key:
+    print("⚠️ WARNING: GEMINI_API_KEY not found in environment variables.")
+
+genai.configure(api_key=api_key)
+
+# Configuration for generation
+generation_config = {
+  "temperature": 0.4,
+  "top_p": 1,
+  "top_k": 32,
+  "max_output_tokens": 2048,
+  "response_mime_type": "application/json",
+}
+
+# --- Model Selection Logic ---
+def get_best_model_name():
+    """Dynamically selects the best available Gemini model."""
+    print("🔍 Auto-detecting available Gemini models...")
+    try:
+        # List all models that support content generation
+        available_models = [
+            m.name for m in genai.list_models() 
+            if 'generateContent' in m.supported_generation_methods
+        ]
+        
+        print(f"📋 Available Models: {available_models}")
+        
+        # Priority list: prefer latest Flash/Lite models first, fallback to Pro
+        # Note: Model names from API usually start with 'models/'
+        priority_list = [
+            "models/gemini-2.5-flash",
+            "models/gemini-2.5-flash-lite",
+            "models/gemini-2.0-flash",
+            "models/gemini-2.0-flash-lite",
+            "models/gemini-1.5-flash",
+            "models/gemini-1.5-pro",
+            "models/gemini-pro",
+            "models/gemini-1.0-pro"
+        ]
+        
+        for target in priority_list:
+            if target in available_models:
+                print(f"✅ Selected Model: {target}")
+                return target.replace("models/", "") # Library often wants just the name, but some versions accept full path. 
+                                                     # Let's strip prefix to be safe as genai.GenerativeModel handles it.
+        
+        # Fallback: Use the first available one
+        if available_models:
+            fallback = available_models[0].replace("models/", "")
+            print(f"⚠️ No priority model found. Using fallback: {fallback}")
+            return fallback
+            
+    except Exception as e:
+        print(f"⚠️ Model listing failed: {e}")
+    
+    print("⚠️ Using default fallback 'gemini-pro'")
+    return "gemini-pro"
+
+# Select the model once at startup, allow env override for debugging
+JUDGE_MODEL_NAME = os.getenv("GEMINI_MODEL_OVERRIDE") or get_best_model_name()
+
+# --- Constants ---
+
+JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "scores": {
+            "type": "object",
+            "description": "Scoring results for each speaker.",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "Logic_Coherence": {"type": "integer", "description": "1-10 score on argument structure."},
+                    "Evidence_Facts": {"type": "integer", "description": "1-10 score on data/facts usage."},
+                    "Delivery_Clarity": {"type": "integer", "description": "1-10 score on pace, tone, volume."},
+                    "Total_Score": {"type": "integer", "description": "Sum of the three scores."}
+                },
+                "required": ["Logic_Coherence", "Evidence_Facts", "Delivery_Clarity", "Total_Score"]
+            }
+        },
+        "overall_winner": {"type": "string", "description": "The winning speaker ID."},
+        "feedback_summary": {
+            "type": "object",
+            "description": "Constructive feedback per speaker.",
+            "additionalProperties": {"type": "string"}
+        }
+    },
+    "required": ["scores", "overall_winner", "feedback_summary"]
+}
+
+SYSTEM_PROMPT = """
+You are an AI Debate Judge. Analyze the transcript and statistics to score speakers (1-10) on Logic, Evidence, and Delivery.
+
+DATA EXPLANATION:
+- WPM (Words Per Minute): Ideal is 130-160. Too fast >190, too slow <100.
+- Pitch Variability: Higher values indicate dynamic intonation (good). Low values (<20Hz) indicate monotone.
+- Voicing Rate: % of time spent speaking vs silence.
+
+SCORING CRITERIA:
+1. Logic: Do arguments follow a clear premise-conclusion structure?
+2. Evidence: Are specific facts or examples cited?
+3. Delivery: Use WPM, Pitch, and Pauses. Penalize monotone or excessive hesitation.
+
+OUTPUT:
+Return ONLY a JSON object matching the schema provided.
+"""
 
 class JudgePipeline:
-    """
-    Manages the overall AI judging process by compiling data and querying the LLM.
-    """
-    
-    def __init__(self, prompt: str, schema: Dict):
-        self.system_prompt = prompt
-        self.output_schema = schema
-    
-    def format_debate_data(self, transcript: List[Dict], stats: Dict) -> str:
-        """Compiles the transcript and statistics into a single, clean prompt string."""
-        
-        # 1. Compile Speaker Statistics
-        stats_str = "--- Speaker Statistics ---\n"
-        for speaker, data in stats.items():
-            stats_str += f"\nSpeaker: {speaker}\n"
-            # Text/Pace stats from Diarization module
-            stats_str += f"  WPM: {data.get('words_per_minute', 0)} | Total Time: {round(data.get('total_time', 0), 2)}s\n"
-            stats_str += f"  Avg Pause: {round(data.get('avg_pause_duration', 0), 2)}s | Total Pause: {round(data.get('total_pause_time', 0), 2)}s\n"
-            # Acoustic stats from feature_extractor.py
-            acoustic = data.get('acoustic_features', {})
-            stats_str += f"  Mean Pitch: {acoustic.get('mean_pitch_hz', 0)}Hz | Volatility: {acoustic.get('pitch_variability_hz', 0)}Hz\n"
-            stats_str += f"  Mean Volume: {acoustic.get('mean_volume_rms', 0)}\n"
-            
-        # 2. Compile Full Transcript
-        transcript_str = "\n--- Debate Transcript (Chronological) ---\n"
-        for seg in transcript:
-            # We can use the confidence score to inform the Evidence/Clarity score
-            confidence = seg.get('confidence', 0.0)
-            transcript_str += f"[{seg['start_time']}s] {seg['speaker']} (Conf: {confidence:.2f}): {seg['text']}\n"
-        
-        return stats_str + "\n" + transcript_str
-
-    def judge_debate(self, debate_data: str) -> Dict:
-        """Sends compiled data to Gemini Pro for scoring."""
-        print("Submitting data to Gemini Pro for judging...")
-        
+    def __init__(self):
+        self.model_name = JUDGE_MODEL_NAME
         try:
-            response = client.models.generate_content(
-                model=JUDGE_MODEL,
-                contents=[self.system_prompt, debate_data],
-                config=genai.types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=self.output_schema
-                )
+            print(f"🚀 Initializing Judge with model: {JUDGE_MODEL_NAME}")
+            self.model = genai.GenerativeModel(
+                model_name=JUDGE_MODEL_NAME,
+                generation_config=generation_config,
+                system_instruction=SYSTEM_PROMPT
             )
-            
-            # The response text will be a valid JSON string matching the schema
-            return json.loads(response.text)
-            
+            print(f"✅ Judge Pipeline initialized successfully")
         except Exception as e:
-            print(f"❌ Error during Gemini Pro call: {e}")
-            return {"error": "LLM Judging Failed", "details": str(e)}
+            print(f"❌ Failed to init Judge Pipeline: {e}")
+            self.model = None
 
+    def format_debate_data(self, transcript: List[Dict], stats: Dict) -> str:
+        """Compiles data into a prompt string."""
+        
+        # 1. Statistics Section
+        prompt = "--- SPEAKER STATISTICS ---\n"
+        for speaker, data in stats.items():
+            prompt += f"\nSPEAKER: {speaker}\n"
+            # Speaking stats
+            prompt += f"  Total Speaking Time: {data.get('total_time', 0):.2f}s\n"
+            prompt += f"  Words Per Minute: {data.get('words_per_minute', 0)}\n"
+            prompt += f"  Avg Pause Duration: {data.get('avg_pause_duration', 0):.2f}s\n"
+            
+            # Acoustic stats
+            acoustic = data.get('acoustic_features', {})
+            prompt += f"  Mean Pitch: {acoustic.get('mean_pitch_hz', 'N/A')} Hz\n"
+            prompt += f"  Pitch Variety (StdDev): {acoustic.get('pitch_variability_hz', 'N/A')} Hz\n"
+            prompt += f"  Volume (RMS): {acoustic.get('mean_volume_rms', 'N/A')}\n"
 
+        # 2. Transcript Section
+        prompt += "\n--- TRANSCRIPT ---\n"
+        for seg in transcript:
+            prompt += f"[{seg['start_time']:.1f}s] {seg['speaker']}: {seg['text']}\n"
+            
+        return prompt
 
-# Define this as a constant in judge_pipeline.py
-SYSTEM_PROMPT = """
-You are an unbiased, professional AI Debate Judge. Your task is to analyze the provided debate transcript and speaker statistics and score each speaker (SPEAKER_00 and SPEAKER_01) on a scale of 1 to 10 for three key categories.
-
---- SCORING GUIDELINES ---
-1. Logic & Argument Coherence:
-   - Analyze the textual flow. Is the argument easy to follow? Are there non-sequiturs or leaps of logic?
-   
-2. Evidence & Facts:
-   - Look for specific mentions of data, facts, or concrete examples in the text.
-   - Use the Whisper Confidence score for each segment as an *indicator* of clarity and certainty, which often correlates with strong factual delivery.
-
-3. Delivery & Clarity:
-   - Use the 'WPM' to judge pace (ideal is 140-160 WPM).
-   - Use 'Total Pause' and 'Avg Pause' to check for fluency and hesitation.
-   - Use 'Mean Pitch' and 'Mean Volume' to assess vocal projection and tone. A highly varied pitch or very low volume suggests poor delivery.
-
---- INSTRUCTION ---
-1. Review the Speaker Statistics and the full Debate Transcript provided below.
-2. Score each speaker for the three categories (1-10).
-3. Determine a single 'overall_winner'.
-4. Provide constructive, detailed feedback for each speaker.
-5. You MUST respond with a single JSON object that strictly adheres to the provided JSON Schema.
-"""
+    def judge_debate(self, formatted_data: str) -> Dict:
+        """Sends data to Gemini."""
+        if not self.model:
+            return {"error": "Judge model not initialized", "model": self.model_name}
+            
+        print("⚖️  Submitting debate data to Gemini...")
+        try:
+            response = self.model.generate_content(formatted_data)
+            return json.loads(response.text)
+        except Exception as e:
+            print(f"❌ Judging error: {e}")
+            return {"error": str(e), "model": self.model_name}
